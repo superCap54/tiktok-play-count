@@ -11,6 +11,7 @@ from playwright.sync_api import BrowserContext, Page, TimeoutError as Playwright
 from utils import (
     BROWSER_PROFILE_DIR,
     MAX_VIDEOS,
+    DateFilter,
     InputProfile,
     ProfileResult,
     VideoData,
@@ -19,6 +20,7 @@ from utils import (
     keep_metric_text,
     now_text,
     safe_join_tiktok_video_url,
+    to_timestamp,
 )
 
 
@@ -97,8 +99,10 @@ class TikTokScraper:
         profiles: list[InputProfile],
         stop_requested: StopFn | None = None,
         progress: Callable[[int, int, ProfileResult], None] | None = None,
+        date_filter: DateFilter | None = None,
     ) -> list[ProfileResult]:
         stop_requested = stop_requested or (lambda: False)
+        date_filter = date_filter or DateFilter()
         results: list[ProfileResult] = []
         self.profile_dir.mkdir(parents=True, exist_ok=True)
 
@@ -111,7 +115,7 @@ class TikTokScraper:
                         break
 
                     try:
-                        result = self.scrape_profile(context, profile, stop_requested)
+                        result = self.scrape_profile(context, profile, stop_requested, date_filter)
                     except Exception as exc:
                         result = self._failed_result(profile, "error", str(exc))
                         self.log(f"{profile.username} failed; recorded and continuing: {exc}")
@@ -127,7 +131,14 @@ class TikTokScraper:
                 self._safe_close_context(context)
         return results
 
-    def scrape_profile(self, context: BrowserContext, profile: InputProfile, stop_requested: StopFn) -> ProfileResult:
+    def scrape_profile(
+        self,
+        context: BrowserContext,
+        profile: InputProfile,
+        stop_requested: StopFn,
+        date_filter: DateFilter | None = None,
+    ) -> ProfileResult:
+        date_filter = date_filter or DateFilter()
         result = ProfileResult(username=profile.username, profile_url=profile.profile_url, scraped_at=now_text())
         self.log(f"正在访问：{profile.profile_url}")
         page: Page | None = None
@@ -170,7 +181,11 @@ class TikTokScraper:
                 return result
 
             self._fill_profile_from_page(page, result)
-            if captured_payloads:
+            if captured_payloads and date_filter.enabled:
+                result.videos = self._collect_filtered_videos(page, captured_payloads, profile.username, date_filter, stop_requested)
+                result.video_count_on_first_page = len(result.videos)
+                self.log(f"日期筛选后保留 {result.video_count_on_first_page} 条作品。")
+            elif captured_payloads:
                 result.videos = self._parse_videos_from_item_list(captured_payloads[-1], profile.username)[:MAX_VIDEOS]
                 result.video_count_on_first_page = len(result.videos)
                 self.log(f"item_list 解析到 {result.video_count_on_first_page} 条作品。")
@@ -303,6 +318,61 @@ class TikTokScraper:
             body_text = _safe_body_text(page)
         return body_text
 
+    def _collect_filtered_videos(
+        self,
+        page: Page,
+        payloads: list[dict],
+        username: str,
+        date_filter: DateFilter,
+        stop_requested: StopFn,
+    ) -> list[VideoData]:
+        videos_by_url: dict[str, VideoData] = {}
+        processed_payload_ids: set[int] = set()
+        stop_by_date = False
+        no_new_rounds = 0
+
+        def consume_payloads() -> int:
+            nonlocal stop_by_date
+            added = 0
+            for payload in list(payloads):
+                payload_id = id(payload)
+                if payload_id in processed_payload_ids:
+                    continue
+                processed_payload_ids.add(payload_id)
+                parsed = self._parse_videos_from_item_list(payload, username)
+                if not parsed:
+                    continue
+                timestamps = [video.create_ts for video in parsed if video.create_ts is not None]
+                if timestamps and min(timestamps) < (date_filter.start_ts or 0):
+                    stop_by_date = True
+                for video in parsed:
+                    if not date_filter.includes(video.create_ts):
+                        continue
+                    key = video.url or video.title or str(video.create_ts)
+                    if key and key not in videos_by_url:
+                        videos_by_url[key] = video
+                        added += 1
+            return added
+
+        consume_payloads()
+        for scroll_index in range(1, date_filter.max_scroll_pages + 1):
+            if stop_requested() or stop_by_date:
+                break
+            before_payload_count = len(payloads)
+            before_video_count = len(videos_by_url)
+            self.log(f"日期筛选已滚动 {scroll_index}/{date_filter.max_scroll_pages} 页。")
+            page.mouse.wheel(0, 1400)
+            page.wait_for_timeout(date_filter.scroll_wait_ms)
+            consume_payloads()
+            if len(payloads) == before_payload_count and len(videos_by_url) == before_video_count:
+                no_new_rounds += 1
+            else:
+                no_new_rounds = 0
+            if no_new_rounds >= 3:
+                self.log("连续多次滚动没有新作品响应，停止滚动。")
+                break
+        return list(videos_by_url.values())
+
     def _parse_videos_from_item_list(self, payload: dict, username: str) -> list[VideoData]:
         items = payload.get("itemList") or payload.get("items") or []
         videos: list[VideoData] = []
@@ -311,6 +381,7 @@ class TikTokScraper:
             stats_v2 = item.get("statsV2") or {}
             video_id = item.get("id") or item.get("itemId")
             author_name = find_first(item, ("uniqueId",)) or username
+            create_ts = to_timestamp(item.get("createTime"))
             videos.append(
                 VideoData(
                     views=keep_metric_text(stats.get("playCount") or stats_v2.get("playCount")),
@@ -318,8 +389,9 @@ class TikTokScraper:
                     comments=keep_metric_text(stats.get("commentCount") or stats_v2.get("commentCount")),
                     favorites=keep_metric_text(stats.get("collectCount") or stats_v2.get("collectCount")),
                     title=keep_metric_text(item.get("desc")),
-                    publish_time=format_tiktok_time(item.get("createTime")),
+                    publish_time=format_tiktok_time(create_ts),
                     url=item.get("shareUrl") or safe_join_tiktok_video_url(author_name, video_id),
+                    create_ts=create_ts,
                 )
             )
         return videos

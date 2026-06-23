@@ -1,0 +1,11 @@
+browser_profile/
+build/
+dist/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.spec
+tiktok_results.xlsx
+~$*.xlsx
+*.log

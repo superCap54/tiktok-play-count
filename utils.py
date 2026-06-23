@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -85,6 +85,53 @@ def safe_join_tiktok_video_url(username: str, video_id: str | None) -> str:
     return f"https://www.tiktok.com/@{clean_name}/video/{video_id}"
 
 
+def format_tiktok_time(value: Any) -> str:
+    timestamp = to_timestamp(value)
+    if timestamp is None:
+        return "" if value in (None, "") else str(value).strip()
+    return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def to_timestamp(value: Any) -> int | None:
+    if value in (None, ""):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def date_to_start_timestamp(value: date) -> int:
+    return int(datetime.combine(value, datetime.min.time()).timestamp())
+
+
+def date_to_end_timestamp(value: date) -> int:
+    return int(datetime.combine(value, datetime.max.time()).timestamp())
+
+
+@dataclass
+class DateFilter:
+    enabled: bool = False
+    start_ts: int | None = None
+    end_ts: int | None = None
+    max_scroll_pages: int = 20
+    scroll_wait_ms: int = 2500
+
+    def includes(self, timestamp: int | None) -> bool:
+        if not self.enabled:
+            return True
+        if timestamp is None:
+            return False
+        if self.start_ts is not None and timestamp < self.start_ts:
+            return False
+        if self.end_ts is not None and timestamp > self.end_ts:
+            return False
+        return True
+
+    def is_older_than_start(self, timestamp: int | None) -> bool:
+        return self.enabled and self.start_ts is not None and timestamp is not None and timestamp < self.start_ts
+
+
 @dataclass
 class InputProfile:
     username: str
@@ -101,6 +148,7 @@ class VideoData:
     title: str = ""
     publish_time: str = ""
     url: str = ""
+    create_ts: int | None = None
 
 
 @dataclass
@@ -129,16 +177,6 @@ def account_output_headers() -> list[str]:
 
 def output_headers() -> list[str]:
     return video_output_headers()
-
-
-def format_tiktok_time(value: Any) -> str:
-    if value in (None, ""):
-        return ""
-    try:
-        timestamp = int(value)
-    except (TypeError, ValueError):
-        return str(value).strip()
-    return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def is_tiktok_url(url: str) -> bool:
